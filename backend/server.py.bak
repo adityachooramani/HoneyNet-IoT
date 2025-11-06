@@ -1,0 +1,203 @@
+"""
+Main Flask application entrypoint.
+Integrates REST API, Socket.IO, serial communication, and database.
+"""
+
+from flask import Flask, request, jsonify
+from flask_socketio import SocketIO
+from flask_cors import CORS
+import os
+import logging
+from logging.handlers import RotatingFileHandler
+from datetime import datetime
+
+from db import init_db, insert_attack
+from api import api_bp, get_source_ip, enrich_ip_geoip
+from serial_handler import SerialHandler
+from socketio_events import register_socketio_events, emit_new_attack, emit_arduino_msg
+
+# Load environment variables
+from dotenv import load_dotenv
+load_dotenv()
+
+# Configuration from environment
+PORT = int(os.environ.get('PORT', 5000))
+SERIAL_BAUD = int(os.environ.get('SERIAL_BAUD', 115200))
+ALLOWED_ORIGINS = os.environ.get('ALLOWED_ORIGINS', 'http://localhost:8080')
+SECRET_KEY = os.environ.get('SECRET_KEY', 'change-me-in-production')
+
+# Setup logging
+log_dir = os.path.dirname(os.path.abspath(__file__))
+log_file = os.path.join(log_dir, 'honeypot.log')
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        RotatingFileHandler(log_file, maxBytes=10*1024*1024, backupCount=5),
+        logging.StreamHandler()
+    ]
+)
+
+logger = logging.getLogger(__name__)
+
+# Initialize Flask app
+app = Flask(__name__)
+app.config['SECRET_KEY'] = SECRET_KEY
+
+# Configure CORS
+cors_origins = [origin.strip() for origin in ALLOWED_ORIGINS.split(',')] if ALLOWED_ORIGINS != '*' else '*'
+CORS(app, resources={r"/*": {"origins": cors_origins}})
+
+# Initialize Socket.IO
+socketio = SocketIO(
+    app,
+    cors_allowed_origins=cors_origins,
+    async_mode='eventlet'
+)
+
+# Initialize serial handler
+serial_handler = SerialHandler(baud_rate=SERIAL_BAUD)
+# Store in app config for access from blueprints
+app.config['serial_handler'] = serial_handler
+
+# Register API blueprint
+app.register_blueprint(api_bp)
+
+# Register Socket.IO events
+register_socketio_events(socketio, serial_handler)
+
+def truncate_payload(payload: str, max_length: int = 2000) -> str:
+    """Truncate payload if too long for logging."""
+    if payload and len(payload) > max_length:
+        return payload[:max_length] + '... [truncated]'
+    return payload or ''
+
+def handle_arduino_message(message: str):
+    """Callback for serial handler to emit Arduino messages via Socket.IO."""
+    emit_arduino_msg(socketio, message)
+
+@app.route('/honeypot/ping', methods=['GET', 'POST'])
+def honeypot_ping():
+    """
+    POST /honeypot/ping - Record an attack.
+    
+    This endpoint:
+    - Detects source IP (handles X-Forwarded-For)
+    - Optionally enriches with GeoIP
+    - Persists to SQLite
+    - Emits new_attack via Socket.IO
+    - Writes 'A\n' to Arduino serial
+    """
+    try:
+        # Get source IP
+        source_ip = get_source_ip()
+        
+        # Extract request details
+        method = request.method
+        path = request.path
+        user_agent = request.headers.get('User-Agent', '')
+        
+        # Get payload from query string, form data, or JSON body
+        payload = ''
+        if request.args.get('info'):
+            payload = request.args.get('info')
+        elif request.form:
+            payload = str(request.form.to_dict())
+        elif request.is_json and request.json:
+            payload = str(request.json)
+        
+        # Truncate payload for logging
+        payload_log = truncate_payload(payload)
+        
+        # Enrich with GeoIP if enabled
+        geo_data = enrich_ip_geoip(source_ip)
+        
+        # Determine severity (simplified - can be enhanced)
+        severity = 'High' if any(keyword in path.lower() for keyword in ['admin', 'login', 'shell', 'cmd']) else 'Low'
+        
+        # Create attack record
+        attack_data = {
+            'timestamp': datetime.utcnow().isoformat() + 'Z',
+            'source_ip': source_ip,
+            'country': geo_data.get('country', ''),
+            'country_code': geo_data.get('country_code', ''),
+            'isp': geo_data.get('isp', ''),
+            'user_agent': user_agent,
+            'method': method,
+            'path': path,
+            'severity': severity,
+            'status': 'detected',
+            'payload': payload
+        }
+        
+        # Persist to database
+        attack_id = insert_attack(attack_data)
+        attack_data['id'] = str(attack_id)
+        
+        # Log attack
+        logger.info(f"Attack logged: ID={attack_id}, IP={source_ip}, Path={path}, Payload={payload_log}")
+        
+        # Emit Socket.IO event
+        emit_new_attack(socketio, attack_data)
+        
+        # Send command to Arduino
+        if serial_handler and serial_handler.is_open:
+            serial_handler.write(b'A\n')
+        
+        return jsonify({
+            'success': True,
+            'attack': attack_data
+        }), 201
+    
+    except Exception as e:
+        logger.error(f"Error in honeypot_ping: {e}", exc_info=True)
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+@app.route('/health', methods=['GET'])
+def health_check():
+    """Health check endpoint."""
+    return jsonify({
+        'status': 'healthy',
+        'serial_open': serial_handler.is_open if serial_handler else False,
+        'mock_serial': serial_handler.is_mock if serial_handler else False
+    }), 200
+
+def main():
+    """Initialize and start the server."""
+    # Initialize database
+    logger.info("Initializing database...")
+    init_db()
+    
+    # Open serial connection
+    logger.info("Opening serial connection...")
+    if serial_handler.open():
+        # Start serial read loop
+        serial_handler.read_loop(handle_arduino_message)
+    else:
+        logger.warning("Serial connection not available - continuing without Arduino")
+    
+    # Start server
+    logger.info(f"Starting server on 0.0.0.0:{PORT}")
+    logger.info(f"CORS allowed origins: {cors_origins}")
+    logger.info(f"Mock serial mode: {serial_handler.is_mock}")
+    
+    try:
+        socketio.run(
+            app,
+            host='0.0.0.0',
+            port=PORT,
+            debug=False,
+            use_reloader=False
+        )
+    except KeyboardInterrupt:
+        logger.info("Shutting down...")
+        if serial_handler:
+            serial_handler.close()
+
+if __name__ == '__main__':
+    main()
+

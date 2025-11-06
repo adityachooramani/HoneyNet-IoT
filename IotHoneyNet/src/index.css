@@ -1,0 +1,109 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Definition of the design system. All colors, gradients, fonts, etc should be defined here. 
+All colors MUST be HSL.
+*/
+
+@layer base {
+  :root {
+    /* IoT Honeypot Dashboard Theme - Blue Security */
+    --background: 215 75% 6%;  /* #08101A - very dark navy */
+    --foreground: 208 100% 95%; /* #E6F3FF - off-white text */
+
+    --panel: 210 65% 17%; /* #0E2A47 - deep blue panels */
+    --panel-foreground: 208 100% 95%;
+
+    --card: 210 65% 17%;
+    --card-foreground: 208 100% 95%;
+
+    --popover: 210 65% 17%;
+    --popover-foreground: 208 100% 95%;
+
+    --primary: 203 92% 61%; /* #3FA9F5 - bright sky blue */
+    --primary-foreground: 208 100% 95%;
+
+    --secondary: 210 65% 17%;
+    --secondary-foreground: 208 100% 95%;
+
+    --muted: 208 100% 81%; /* #9CC8FF - light steel blue */
+    --muted-foreground: 208 100% 81%;
+
+    --accent: 203 92% 61%; /* #3FA9F5 */
+    --accent-foreground: 208 100% 95%;
+    
+    --accent-2: 203 100% 40%; /* #0077CC - vivid blue hover */
+
+    --destructive: 0 79% 70%; /* #FF6B6B - salmon red */
+    --destructive-foreground: 208 100% 95%;
+    
+    --success: 142 71% 58%; /* #4ADE80 - green */
+
+    --border: 210 50% 25%;
+    --input: 210 50% 25%;
+    --ring: 203 92% 61%;
+
+    --radius: 1rem;
+
+    --sidebar-background: 215 75% 8%;
+    --sidebar-foreground: 208 100% 95%;
+    --sidebar-primary: 203 92% 61%;
+    --sidebar-primary-foreground: 208 100% 95%;
+    --sidebar-accent: 210 65% 20%;
+    --sidebar-accent-foreground: 208 100% 95%;
+    --sidebar-border: 210 50% 25%;
+    --sidebar-ring: 203 92% 61%;
+    
+    /* Glow effects */
+    --glow-accent: 203 92% 61%;
+    --glow-success: 142 71% 58%;
+    --glow-danger: 0 79% 70%;
+  }
+}
+
+@layer base {
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans:wght@400;500;600&display=swap');
+  
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+    font-family: 'Noto Sans', system-ui, -apple-system, sans-serif;
+  }
+  
+  h1, h2, h3, h4, h5, h6 {
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  }
+}
+
+@layer utilities {
+  .glow-accent {
+    box-shadow: 0 0 20px hsl(var(--glow-accent) / 0.3);
+  }
+  
+  .glow-success {
+    box-shadow: 0 0 20px hsl(var(--glow-success) / 0.3);
+  }
+  
+  .glow-danger {
+    box-shadow: 0 0 20px hsl(var(--glow-danger) / 0.3);
+  }
+  
+  .panel-blur {
+    backdrop-filter: blur(8px);
+    background: hsl(var(--panel) / 0.8);
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+  }
+}

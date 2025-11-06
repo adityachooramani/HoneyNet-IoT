@@ -1,0 +1,13 @@
+{
+  "name": "honeypot-backend-tests",
+  "version": "1.0.0",
+  "description": "Test dependencies for IoT Honeypot backend",
+  "scripts": {
+    "test-socket": "node socket_test.js"
+  },
+  "dependencies": {
+    "socket.io-client": "^4.5.0"
+  }
+}
+
+

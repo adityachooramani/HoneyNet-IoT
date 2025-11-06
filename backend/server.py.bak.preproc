@@ -1,0 +1,407 @@
+"""
+Main Flask application entrypoint.
+Integrates REST API, Socket.IO, serial communication, and database.
+"""
+
+# IMPORTANT: monkey-patch before other imports to make blocking libs cooperative with eventlet
+import eventlet
+eventlet.monkey_patch()
+
+# then normal imports
+import os
+import datetime
+import sqlite3
+import queue
+import logging
+import time  # still available, but use eventlet.sleep below
+from flask import Flask, request, jsonify, render_template_string
+from flask_socketio import SocketIO, emit
+from flask_cors import CORS
+import requests
+import serial
+import serial.tools.list_ports
+import threading
+
+from logging.handlers import RotatingFileHandler
+from datetime import datetime
+
+from db import init_db, insert_attack
+from api import api_bp, get_source_ip, enrich_ip_geoip
+from serial_handler import SerialHandler
+from socketio_events import register_socketio_events, emit_new_attack, emit_arduino_msg
+
+# Load environment variables
+from dotenv import load_dotenv
+load_dotenv()
+
+# ---- CONFIG ----
+PORT = int(os.environ.get("PORT", 5000))
+SERIAL_BAUD = int(os.environ.get("SERIAL_BAUD", 115200))   # must match Arduino Serial.begin
+# Default serial device: use env var ARDUINO_SERIAL or fallback to /dev/ttyUSB0 (your system)
+# If left empty, open_serial() will attempt auto-detection.
+SERIAL_DEVICE = os.environ.get("ARDUINO_SERIAL", "/dev/ttyUSB0")
+ALLOWED_ORIGINS = os.environ.get('ALLOWED_ORIGINS', 'http://localhost:8080')
+SECRET_KEY = os.environ.get('SECRET_KEY', 'change-me-in-production')
+# ----------------
+
+# Setup logging
+log_dir = os.path.dirname(os.path.abspath(__file__))
+log_file = os.path.join(log_dir, 'honeypot.log')
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        RotatingFileHandler(log_file, maxBytes=10*1024*1024, backupCount=5),
+        logging.StreamHandler()
+    ]
+)
+
+logger = logging.getLogger(__name__)
+
+# Initialize Flask app
+app = Flask(__name__)
+app.config['SECRET_KEY'] = SECRET_KEY
+
+# Configure CORS
+cors_origins = [origin.strip() for origin in ALLOWED_ORIGINS.split(',')] if ALLOWED_ORIGINS != '*' else '*'
+CORS(app, resources={r"/*": {"origins": cors_origins}})
+
+# Initialize Socket.IO with tightened config
+socketio = SocketIO(
+    app,
+    cors_allowed_origins=[os.environ.get("ALLOWED_ORIGIN", "http://localhost:8080")],
+    async_mode='eventlet',
+    logger=False,
+    engineio_logger=False,
+    ping_interval=25,
+    ping_timeout=60,
+    max_http_buffer_size=10000000
+)
+
+# Initialize serial handler
+serial_handler = SerialHandler(baud_rate=SERIAL_BAUD)
+# Store in app config for access from blueprints
+app.config['serial_handler'] = serial_handler
+
+# Register API blueprint
+app.register_blueprint(api_bp)
+
+# Register Socket.IO events
+register_socketio_events(socketio, serial_handler)
+
+# Global serial connection for direct writes (attack/safe commands)
+ser = None
+
+# --- Serial writer queue (single writer) ---
+class SerialWriter:
+    """Queue-based writer that never blocks request handlers.
+       - Drops writes if queue too large
+       - Uses serial write_timeout to avoid blocking
+       - Performs one quick retry, otherwise logs and moves on.
+    """
+    def __init__(self, serial_obj_getter, max_queue: int = 200, logger=None):
+        # serial_obj_getter is a callable that returns the current `ser` object (or None)
+        self.get_ser = serial_obj_getter
+        self.q = queue.Queue()
+        self.running = True
+        self.logger = logger or logging.getLogger("serial_writer")
+        self.max_queue = max_queue
+        # start background greenlet
+        eventlet.spawn_n(self._worker)
+        self.logger.info("SerialWriter started (max_queue=%d)", max_queue)
+
+    def _worker(self):
+        while self.running:
+            try:
+                payload = self.q.get(timeout=0.5)  # wait for an item
+            except queue.Empty:
+                eventlet.sleep(0.01)
+                continue
+            try:
+                s = self.get_ser()
+                if s and getattr(s, "is_open", False):
+                    # Attempt write with exception handling; avoid flush to reduce blocking
+                    try:
+                        s.write(payload)
+                        self.logger.info("Serial: wrote %r", payload)
+                    except Exception as e:
+                        self.logger.warning("Serial write failed (retry once): %s", e)
+                        try:
+                            eventlet.sleep(0.02)
+                            s.write(payload)
+                            self.logger.info("Serial retry wrote %r", payload)
+                        except Exception as e2:
+                            self.logger.error("Serial retry failed: %s", e2)
+                else:
+                    self.logger.warning("No serial open; discarding payload %r", payload)
+            except Exception as e:
+                self.logger.exception("SerialWriter worker error: %s", e)
+            finally:
+                try:
+                    self.q.task_done()
+                except Exception:
+                    pass
+            # small cooperative yield and queue size monitor
+            if self.q.qsize() > 50:
+                self.logger.warning("SerialWriter queue size high: %d", self.q.qsize())
+            eventlet.sleep(0.005)
+
+    def send(self, payload: bytes) -> bool:
+        """Try to enqueue payload. Return True if queued, False if dropped."""
+        if self.q.qsize() >= self.max_queue:
+            self.logger.warning("Serial writer overloaded (qsize=%d); dropping payload %r", self.q.qsize(), payload)
+            return False
+        try:
+            self.q.put_nowait(payload)
+            return True
+        except Exception as e:
+            self.logger.exception("Failed to enqueue serial payload: %s", e)
+            return False
+
+    def stop(self):
+        self.running = False
+
+# Create a getter for the global ser
+def _get_ser():
+    global ser
+    return ser
+
+# Initialize SerialWriter (will be started after open_serial() in main)
+serial_writer = None
+
+def find_arduino_serial():
+    """Try to auto-detect Arduino-like device if SERIAL_DEVICE not set or not available."""
+    ports = list(serial.tools.list_ports.comports())
+    for p in ports:
+        desc = (p.description or "").lower()
+        # common substrings: 'arduino', 'ttyacm', 'usb serial', 'ch340', 'ftdi'
+        if ('arduino' in desc) or ('ttyacm' in p.device) or ('ttyusb' in p.device) or ('ch340' in desc) or ('ftdi' in desc):
+            return p.device
+    return None
+
+def open_serial():
+    """Open serial port with write_timeout to avoid blocking writes. Return serial or None."""
+    global ser
+    # Prefer explicit env var; else try configured fallback; else auto-detect
+    device = os.environ.get("ARDUINO_SERIAL") or SERIAL_DEVICE or find_arduino_serial()
+    if not device:
+        logging.getLogger("serial_handler").warning("No serial device found. Set ARDUINO_SERIAL or connect Arduino.")
+        ser = None
+        return None
+    try:
+        s = serial.Serial(port=device, baudrate=SERIAL_BAUD, timeout=0.1, write_timeout=0.1)
+        logging.getLogger("serial_handler").info("Opened serial %s at %s (timeouts=0.1s)", device, SERIAL_BAUD)
+        ser = s
+        eventlet.sleep(0.2)
+        return s
+    except Exception as e:
+        logging.getLogger("serial_handler").exception("Failed to open serial %s: %s", device, e)
+        ser = None
+        return None
+
+def safe_serial_write(payload: bytes):
+    """Write to serial via queue if available, catching exceptions."""
+    global serial_writer
+    if serial_writer:
+        serial_writer.send(payload)
+        return True
+    else:
+        logger.debug(f"SerialWriter not initialized - cannot write {payload}")
+        return False
+
+def truncate_payload(payload: str, max_length: int = 2000) -> str:
+    """Truncate payload if too long for logging."""
+    if payload and len(payload) > max_length:
+        return payload[:max_length] + '... [truncated]'
+    return payload or ''
+
+def handle_arduino_message(message: str):
+    """Callback for serial handler to emit Arduino messages via Socket.IO."""
+    emit_arduino_msg(socketio, message)
+
+@app.route('/honeypot/ping', methods=['GET', 'POST'])
+def honeypot_ping():
+    """
+    POST /honeypot/ping - Record an attack.
+    
+    This endpoint:
+    - Detects source IP (handles X-Forwarded-For)
+    - Optionally enriches with GeoIP
+    - Persists to SQLite
+    - Emits new_attack via Socket.IO
+    - Writes 'A\n' to Arduino serial
+    """
+    try:
+        # Get source IP
+        source_ip = get_source_ip()
+        
+        # Extract request details
+        method = request.method
+        path = request.path
+        user_agent = request.headers.get('User-Agent', '')
+        
+        # Get payload from query string, form data, or JSON body
+        payload = ''
+        if request.args.get('info'):
+            payload = request.args.get('info')
+        elif request.form:
+            payload = str(request.form.to_dict())
+        elif request.is_json and request.json:
+            payload = str(request.json)
+        
+        # Truncate payload for logging
+        payload_log = truncate_payload(payload)
+        
+        # Enrich with GeoIP if enabled
+        geo_data = enrich_ip_geoip(source_ip)
+        
+        # Determine severity (simplified - can be enhanced)
+        severity = 'High' if any(keyword in path.lower() for keyword in ['admin', 'login', 'shell', 'cmd']) else 'Low'
+        
+        # Create attack record
+        attack_data = {
+            'timestamp': datetime.utcnow().isoformat() + 'Z',
+            'source_ip': source_ip,
+            'country': geo_data.get('country', ''),
+            'country_code': geo_data.get('country_code', ''),
+            'isp': geo_data.get('isp', ''),
+            'user_agent': user_agent,
+            'method': method,
+            'path': path,
+            'severity': severity,
+            'status': 'detected',
+            'payload': payload
+        }
+        
+        # Timing instrumentation start
+        t0 = time.time()
+
+        # Persist to database
+        attack_id = insert_attack(attack_data)
+        attack_data['id'] = str(attack_id)
+        
+        # Log attack
+        logger.info(f"Attack logged: ID={attack_id}, IP={source_ip}, Path={path}, Payload={payload_log}")
+        
+        # Emit Socket.IO event asynchronously (non-blocking)
+        try:
+            eventlet.spawn_n(lambda p=attack_data: emit_new_attack(socketio, p))
+        except Exception:
+            logger.exception("Failed to spawn emit for new_attack")
+        
+        # Non-blocking: queue the attack + safe command
+        safe_serial_write(b'A\n')
+        # schedule safe reset on separate greenlet (non-blocking)
+        def _schedule_safe(delay=3.0):
+            def _task():
+                eventlet.sleep(delay)
+                safe_serial_write(b'S\n')
+            # spawn a greenlet (non-blocking)
+            eventlet.spawn_n(_task)
+        _schedule_safe(delay=3.0)
+
+        # Timing instrumentation end
+        t1 = time.time()
+        logger.info("Handled attack id=%s ip=%s total=%.3f qsize=%d",
+                    attack_id, source_ip, (t1 - t0), serial_writer.q.qsize() if serial_writer else -1)
+        
+        return jsonify({
+            'success': True,
+            'attack': attack_data
+        }), 201
+    
+    except Exception as e:
+        logger.error(f"Error in honeypot_ping: {e}", exc_info=True)
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+@app.route('/health', methods=['GET'])
+def health_check():
+    """Health check endpoint."""
+    return jsonify({
+        'status': 'healthy',
+        'serial_open': serial_handler.is_open if serial_handler else False,
+        'mock_serial': serial_handler.is_mock if serial_handler else False,
+        'direct_serial_open': ser is not None and getattr(ser, 'is_open', False) if ser else False
+    }), 200
+
+@app.route('/api/serial/send', methods=['POST'])
+def api_serial_send():
+    """Manual endpoint to send test commands (A/S) to Arduino."""
+    data = request.get_json(silent=True) or {}
+    cmd = data.get('cmd', '').strip().upper()
+    if not cmd:
+        return jsonify({'ok': False, 'error': 'missing cmd'}), 400
+    b = (cmd[0] + '\n').encode()
+    ok = safe_serial_write(b)
+    return jsonify({'ok': ok, 'cmd': cmd})
+
+def main():
+    """Initialize and start the server."""
+    # Initialize database
+    logger.info("Initializing database...")
+    init_db()
+    
+    # Open serial connection (for read loop via SerialHandler)
+    logger.info("Opening serial connection...")
+    if serial_handler.open():
+        # Start serial read loop
+        serial_handler.read_loop(handle_arduino_message)
+    else:
+        logger.warning("Serial connection not available - continuing without Arduino")
+    
+    # Open direct serial connection for attack/safe writes
+    logger.info("Opening direct serial connection for attack/safe commands...")
+    open_serial()
+    
+    # Initialize SerialWriter after ser is available
+    global serial_writer
+    serial_writer = SerialWriter(serial_obj_getter=_get_ser, logger=logging.getLogger("serial_writer"))
+    
+    # Optional: WebSocket client watchdog for observability
+    def ws_watchdog():
+        wlog = logging.getLogger("ws_watchdog")
+        while True:
+            try:
+                clients = 0
+                try:
+                    if hasattr(socketio.server, 'manager') and socketio.server.manager:
+                        mgr = socketio.server.manager
+                        if hasattr(mgr, 'rooms') and isinstance(mgr.rooms, dict) and '/' in mgr.rooms:
+                            clients = sum(len(sids) for sids in mgr.rooms.get('/', {}).values())
+                except Exception:
+                    clients = "unknown"
+                qsize = 0
+                try:
+                    qsize = serial_writer.q.qsize() if serial_writer else -1
+                except Exception:
+                    qsize = -1
+                wlog.info("WS watchdog - clients=%s qsize=%s", clients, qsize)
+            except Exception:
+                wlog.exception("WS watchdog exception")
+            eventlet.sleep(10.0)
+
+    # Start watchdog
+    eventlet.spawn_n(ws_watchdog)
+
+    # Start server
+    logger.info(f"Starting server on 0.0.0.0:{PORT}")
+    logger.info(f"CORS allowed origins: {cors_origins}")
+    logger.info(f"Mock serial mode: {serial_handler.is_mock}")
+    
+    try:
+        port = int(os.environ.get('PORT', PORT))
+        socketio.run(app, host='0.0.0.0', port=port, debug=False, use_reloader=False)
+    except KeyboardInterrupt:
+        logger.info("Shutting down...")
+        if serial_writer:
+            serial_writer.stop()
+        if serial_handler:
+            serial_handler.close()
+
+if __name__ == '__main__':
+    main()
+
